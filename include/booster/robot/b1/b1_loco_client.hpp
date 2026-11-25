@@ -135,9 +135,17 @@ public:
     int32_t SendApiRequestWithResponse(LocoApiId api_id, const std::string &param, Response &resp);
 
     /**
+     * @brief Returns the complete RPC response with a per-request timeout.
+     * @param timeout_ms Response timeout in milliseconds.
+     * @see SendApiRequestWithResponse(LocoApiId, const std::string &, Response &)
+     */
+    int32_t SendApiRequestWithResponse(LocoApiId api_id, const std::string &param,
+                                       Response &resp, int64_t timeout_ms);
+
+    /**
      * @brief Change robot mode
      * @note Supported model: K1 | T1 | T2
-     * @note RobotMode::kSoccer supported model: K1 | T1
+     * @note Soccer is supported on K1, T1 and standard T2. T2_Hand keeps Soccer disabled.
      *
      * @param mode robot mode, see RobotMode enum for available mode definitions
      *
@@ -148,6 +156,31 @@ public:
         ChangeModeParameter change_mode(mode);
         std::string param = change_mode.ToJson().dump();
         return SendApiRequest(LocoApiId::kChangeMode, param);
+    }
+
+    /**
+     * @brief Set the output and handoff policy for subsequent actual CustomMode entries.
+     * @param policy Prepare-pose interpolation (default), zero kp/kd/torque, or
+     * whole-body smooth transition. Smooth transition blends into valid LowCmd
+     * output, or the existing prepare-pose output when no valid LowCmd is available.
+     * Valid user commands always take priority as the target output. The other
+     * two policies do not use outer whole-body blending.
+     * @return 0 after the robot has stored the policy; 400 for an invalid policy,
+     * otherwise an RPC error. Firmware without this API returns an error;
+     * firmware accepting only policies 0/1 rejects kSmoothTransition with 400.
+     * @note Call successfully before ChangeMode(RobotMode::kCustom). Setting this
+     * while CustomMode is active does not change the current entry's behavior.
+     * Repeated ChangeMode(kCustom) does not guarantee a new entry.
+     * @note The policy is shared by all clients of the robot's motion process;
+     * the last successful Set wins. It survives mode changes and SDK disconnects.
+     * Restarting the motion process restores kPreparePose.
+     */
+    int32_t SetCustomModeEntryPolicy(CustomModeEntryPolicy policy) {
+        const SetCustomModeEntryPolicyParameter param(policy);
+        if (!param.IsValid()) {
+            return kRpcStatusCodeBadRequest;
+        }
+        return SendApiRequest(LocoApiId::kSetCustomModeEntryPolicy, param.ToJson().dump());
     }
 
     /**
@@ -424,8 +457,8 @@ public:
      * @brief The robot gets up to specified mode, either kWalking or kSoccer
      * @note Supported model: K1 | T1 | T2
      * @note GetUpVersion::kV2 supported model: K1
-     * @note T2 supports kV1 with walking mode, but soccer mode is disabled on
-     * T2. T1_7DofArm returns
+     * @note Standard T2 supports kV1 with Walking or Soccer. T2_Hand keeps
+     * Soccer disabled. T1_7DofArm returns
      * kRpcStatusCodeServerRefused because hand actions are disabled.
      *
      * @param mode target mode after getting up, options are: kWalking, kSoccer
@@ -773,7 +806,8 @@ public:
      * @brief Make the robot perform a whole body dance.
      * @note Supported model: K1 | T2
      * @note Values through WholeBodyDanceId::kMichaelDance1And2 supported model: K1
-     * @note WholeBodyDanceId::kBowAndArrow and kCharlestonDance supported model: T2
+     * @note WholeBodyDanceId::kBowAndArrow, kCharlestonDance,
+     * kStreetDance and kSweetSwayDance supported model: T2
      *
      * @param dance_id The identifier of the whole body dance to be performed
      *
@@ -830,6 +864,10 @@ public:
     /**
      * @brief Loads a custom trained trajectory and its model configuration.
      * @note Supported model: K1 | T2
+     * @note Model paths ending in .onnx use the motion service's ONNX Runtime
+     * loader; other model paths use TorchScript. Trajectory data remains a
+     * PyTorch pickle containing dof_pos, dof_vel and rot_mat tensors.
+     * ONNX requires a motion build with ENABLE_ONNXRUNTIME enabled.
      *
      * @param traj Trajectory file, model file, gains, scales, and joint-order
      * configuration.
@@ -840,9 +878,21 @@ public:
      * @see @ref b1_loco_model_support_matrix
      */
     int32_t LoadCustomTrainedTraj(const CustomTrainedTraj &traj, std::string &tid) {
+        return LoadCustomTrainedTraj(traj, tid, 1000);
+    }
+
+    /**
+     * @brief Loads a custom trajectory with a per-request timeout.
+     * @param timeout_ms Response timeout in milliseconds. Model initialization
+     * may need longer than the default one second.
+     * @see LoadCustomTrainedTraj(const CustomTrainedTraj &, std::string &)
+     */
+    int32_t LoadCustomTrainedTraj(const CustomTrainedTraj &traj, std::string &tid,
+                                 int64_t timeout_ms) {
         std::string param = traj.ToJson().dump();
         Response resp;
-        int32_t ret = SendApiRequestWithResponse(LocoApiId::kLoadCustomTrainedTraj, param, resp);
+        int32_t ret = SendApiRequestWithResponse(LocoApiId::kLoadCustomTrainedTraj,
+                                                 param, resp, timeout_ms);
         if (ret != 0) {
             return ret;
         }
@@ -941,11 +991,17 @@ public:
      * @param version visual kick version, options are: kV1, kV2
      *
      * @return 0 if success, otherwise return error code
-     * @note Neither version is rejected by model name. kV1 requests the base
-     * visual-kick path. kV2 uses the WBC path where enabled by the factory
-     * software and otherwise falls back to the configured non-WBC path. T1/T2
-     * may therefore accept the request, but missing or unreachable motions return
-     * kRpcStatusCodeStateTransitionFailed.
+     * @note kV1 requests the base visual-kick controller (the low-speed kick on
+     * T2). On T2, V1 naturally returns to the current mode's default controller.
+     * Explicit V1 stop returns to humanlike gait in T2 Walking or controller
+     * 12 in Soccer. On K1, and on T2 in Soccer, kV2 starts/stops automatic
+     * kicking only within active controller 12; another controller causes
+     * kRpcStatusCodeServerRefused. V2 stop keeps this Soccer controller active.
+     * T2 Walking and legacy models switch to V2 on start and to their walking
+     * controller on stop; entry does not itself enable automatic kicking.
+     * T2_Hand provides neither visual-kick controller. Send ball/goal references
+     * separately as brain::msg::Kick on kTopicKickReference (rt/kick_ball).
+     * A successful RPC acknowledges handling, not a completed physical kick.
      * @see @ref b1_loco_model_support_matrix
      */
     int32_t VisualKick(bool start, VisualKickVersion version = VisualKickVersion::kV1) {
@@ -1039,10 +1095,9 @@ public:
      *
      * @return 0 if success, otherwise return error code
      * @note The server maps each GaitType to a body control without a model-name
-     * gate. Current graphs broadly provide kHalfBodyHumanlikeGaitV2, while the
-     * other values are primarily configured on K1. If the mapped body control
-     * cannot be selected, the service returns
-     * kRpcStatusCodeStateTransitionFailed.
+     * gate. Missing or unreachable controls fail the request. Calling
+     * SwitchGait also updates the Walking default controller,
+     * including when the call is made from Soccer.
      * @see @ref b1_loco_model_support_matrix
      */
     int32_t SwitchGait(GaitType gait_type) {

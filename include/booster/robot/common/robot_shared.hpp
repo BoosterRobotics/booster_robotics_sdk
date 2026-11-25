@@ -10,7 +10,7 @@ enum class RobotMode {
     kPrepare = 1,  ///< Maintain a two-foot standing posture before walking.
     kWalking = 2,  ///< Enable locomotion and walking-mode actions.
     kCustom = 3,   ///< Enable custom body controls and actions.
-    kSoccer = 4,   ///< Enable soccer locomotion and actions; supported model: K1 | T1.
+    kSoccer = 4,   ///< Soccer locomotion/actions on K1, T1 and standard T2; configuration-dependent.
 };
 
 /** @brief Body controller selected within a robot mode. */
@@ -73,11 +73,16 @@ enum class ProneBodyControlPosture {
     kSoccerKicking = 5,    ///< Soccer kicking posture.
 };
 
-/** @brief RoboCup behavior execution state. */
+/**
+ * @brief RoboCup behavior status reported by Motion.
+ * @note The current backend reports SHOOTING while Soccer controller 12 has
+ * automatic kicking enabled, even when ball references have expired. It
+ * reports RUNNING otherwise and does not currently produce PASSING.
+ */
 enum class RobocupBehaviorStatus {
-    RUNNING = 0,  ///< Behavior execution is in progress.
-    SHOOTING = 1, ///< The robot is executing a shot.
-    PASSING = 2,  ///< The robot is executing a pass.
+    RUNNING = 0,  ///< Soccer V2 automatic kicking is not enabled in the active mode/controller.
+    SHOOTING = 1, ///< Soccer V2 automatic kicking is enabled; not a physical kick-completion event.
+    PASSING = 2,  ///< Protocol value reserved for passing; not emitted by the current backend.
 };
 
 /** @brief Status of a custom or built-in trained trajectory. */
