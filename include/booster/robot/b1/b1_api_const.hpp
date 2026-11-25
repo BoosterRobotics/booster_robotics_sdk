@@ -79,15 +79,16 @@ static const std::string kTopicTrainedTrajStatus = "rt/trained_traj_status";
 
 /**
  * @brief Soccer behavior-state topic.
- * @note Supported model: K1 | T1
- * @note Soccer mode is disabled on T2.
+ * @note Supported model: K1 | T1 | standard T2, with robocup_enable enabled.
+ * @note Current Motion reports the Soccer V2 automatic-kick switch, not a physical kick event.
  */
 static const std::string kTopicRobocupBehaviorStatus = "rt/robocup_behavior_status";
 
 /**
  * @brief Visual/soccer kick reference-command topic.
- * @note Supported model: K1 | T1
- * @note T2 has no visual-kick controller.
+ * @note Supported model: K1 | T1 | standard T2, where the corresponding controller exists.
+ * @note Supplies ball/goal references separately from the VisualKick start/stop RPC.
+ * T2_Hand currently provides neither visual-kick controller.
  */
 static const std::string kTopicKickReference = "rt/kick_ball";
 

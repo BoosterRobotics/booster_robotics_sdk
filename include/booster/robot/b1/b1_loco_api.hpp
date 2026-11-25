@@ -48,7 +48,7 @@ namespace b1 {
  *
  * | Operation or option | Supported models | Restrictions |
  * | --- | --- | --- |
- * | RobotMode::kSoccer | K1, T1 | Soccer mode is disabled on T2. |
+ * | RobotMode::kSoccer | K1, T1, standard T2 | Standard T2 enables Soccer by default; entering it still requires a mode-change request. T2_Hand keeps Soccer disabled and has no visual-kick controllers. |
  * | LocoApiId::kWaveHand | K1, T1, T2 | T2 supports start only; a manual stop request is refused. |
  * | LocoApiId::kLieDown | K1, T1, T2 | Availability follows the factory action configuration; disabled configurations return kRpcStatusCodeServerRefused. T1 has a lie-down trajectory and T2 has a model-specific trajectory. K1 currently accepts the request, but all of its configured nested-trajectory slots are placeholders; it can return success while commanding a non-lie-down zero-position trajectory. |
  * | GetUpVersion::kV1 | K1, T1, T2 | Applies to both get-up operations. |
@@ -58,12 +58,12 @@ namespace b1 {
  * | LocoApiId::kPushUp | Configuration-dependent | No public B1LocoClient convenience method. Generic RPC dispatches a model-configured nested trajectory. A disabled action capability returns kRpcStatusCodeServerRefused; an unavailable trajectory can fail or execute a configured placeholder. |
  * | LocoApiId::kShoot | Configuration-dependent | No model-name gate. A model without the required reachable motion returns kRpcStatusCodeStateTransitionFailed. |
  * | WholeBodyDanceId values 0 through 9 | K1 | T1 supports no whole-body dance IDs. |
- * | WholeBodyDanceId::kBowAndArrow, WholeBodyDanceId::kCharlestonDance | T2 | T1 supports no whole-body dance IDs. |
+ * | WholeBodyDanceId::kBowAndArrow, WholeBodyDanceId::kCharlestonDance, WholeBodyDanceId::kStreetDance, WholeBodyDanceId::kSweetSwayDance | T2 | T1 supports no whole-body dance IDs. |
  * | Custom trained-trajectory load/activate/unload | K1, T2 | T1 has no trained-trajectory body controller. |
  * | EnterWBCGait / ExitWBCGait | Configuration-dependent | No model-name gate. If the configured gait motion is absent or cannot be entered, the call returns kRpcStatusCodeStateTransitionFailed. Current K1 factory software provides the WBC gait path. |
  * | Lion-dance operations | Configuration-dependent | The current K1 factory software provides the required motions; handlers do not reject other models by name. A missing or unreachable required motion normally returns kRpcStatusCodeStateTransitionFailed. A failed arm-fix precondition can instead return kRpcStatusCodeInternalServerError. LionDancePrepare can acknowledge an asynchronous intermediate transition before the final pose is entered. |
- * | GaitType values | Configuration-dependent | Each value maps to a body control. Current graphs make kHalfBodyHumanlikeGaitV2 broadly available and the other values primarily K1 capabilities; missing controls return kRpcStatusCodeStateTransitionFailed. |
- * | VisualKickVersion values | Configuration-dependent | No model-name gate. kV1 requests the base visual-kick path. Where the factory software does not enable the WBC gait path, kV2 falls back to the configured non-WBC path instead of being rejected solely by version. Missing or unreachable motions return kRpcStatusCodeStateTransitionFailed. |
+ * | GaitType values | Configuration-dependent | Each value maps to a body control. Missing or unreachable controls fail the request. |
+ * | VisualKickVersion values | Model/mode/configuration-dependent | kV1 requests the base visual-kick controller (the low-speed kick on T2). K1 and T2 Soccer kV2 toggle automatic kicking only in active controller 12; another controller causes refusal. T2 Walking kV2 switches into 12 on start and back to humanlike gait on stop, without enabling automatic kicking on entry. Ball/goal references still arrive through rt/kick_ball. T2_Hand provides neither visual-kick controller. |
  * | LocoApiId::kHandOnChestGreeting | T2 | Requests are rejected on K1 and T1. |
  * | LocoApiId::kSwitchHandEndEffectorControlMode | Backend-dependent | The robot-state-manager RPC handler does not implement this ID and returns kRpcStatusCodeBadRequest. The legacy LocoApiService on the same topic does implement it. |
  *
@@ -88,7 +88,7 @@ const std::string kLocoApiOperationEventChannelName = "rt/LocoApiOperationEvent"
  * SendApiRequest APIs and for protocol diagnostics.
  */
 enum class LocoApiId {
-    kChangeMode = 2000,                       ///< Change mode; soccer mode supported model: K1 | T1.
+    kChangeMode = 2000,                       ///< Change mode; Soccer supported on K1, T1 and standard T2.
     kMove = 2001,                             ///< Command planar linear and angular velocity.
     kRotateHead = 2004,                       ///< Rotate the head to a target pitch and yaw.
     kWaveHand = 2005,                         ///< Wave a hand; supported model: K1 | T1 | T2. T2 supports start only.
@@ -123,7 +123,7 @@ enum class LocoApiId {
     kEnterWBCGait = 2035,                     ///< Enter the configured WBC gait; unavailable transitions fail.
     kExitWBCGait = 2036,                      ///< Exit to the configured humanlike gait; unavailable transitions fail.
     kMoveDualHandEndEffector = 2037,          ///< Move both hand end effectors; supported model: K1 | T1.
-    kVisualKick = 2038,                       ///< Run visual kick using configured primary or fallback controls.
+    kVisualKick = 2038,                       ///< Start/stop visual kick according to model, mode and active controller.
     kLionDancePrepare = 2039,                 ///< Enter or leave lion-dance preparation; supported model: K1.
     kLionDanceStart = 2040,                   ///< Start a lion-dance routine; supported model: K1.
     kLionDanceMove = 2041,                    ///< Start or stop lion-dance locomotion; supported model: K1.
@@ -134,15 +134,22 @@ enum class LocoApiId {
     kGetRobotModel = 2046,                    ///< Query the static robot model.
     kGetTrainedTrajStatus = 2047,             ///< Query trained-trajectory execution status.
     kHandOnChestGreeting = 2050,              ///< Raise or lower the chest greeting; supported model: T2.
+    kSetCustomModeEntryPolicy = 2056,       ///< Set the policy for subsequent actual CustomMode entries.
+};
+
+/** @brief Output and handoff policy for actual CustomMode entries. */
+enum class CustomModeEntryPolicy : int32_t {
+    kPreparePose = 0,  ///< Prepare-pose interpolation without outer whole-body blending (default).
+    kZeroTorque = 1,   ///< Zero kp/kd/feedforward torque without outer whole-body blending until a valid user command arrives.
+    kSmoothTransition = 2, ///< Smooth whole-body transition to valid user-command output, or prepare-pose output when no valid LowCmd exists.
 };
 
 /**
  * @brief Available humanlike gait implementations.
  * @note The RPC handler does not gate these values by model. Each value maps to
  * a body control in the active state graph. Current configurations broadly
- * provide kHalfBodyHumanlikeGaitV2, while the other values are primarily K1
- * capabilities. If the mapped control cannot be selected, the service returns
- * kRpcStatusCodeStateTransitionFailed.
+ * provide kHalfBodyHumanlikeGaitV2. A missing or unreachable mapped control
+ * causes the request to fail.
  */
 enum class GaitType {
     kWholeBodyHumanlikeGait = 0,   ///< Whole-body gait currently configured primarily on K1.
@@ -249,7 +256,7 @@ public:
 /**
  * @brief Request payload for changing the robot operating mode.
  * @note Supported model: K1 | T1 | T2
- * @note RobotMode::kSoccer supported model: K1 | T1
+ * @note Soccer is supported on K1, T1 and standard T2; T2_Hand keeps it disabled.
  */
 class ChangeModeParameter {
 public:
@@ -276,6 +283,39 @@ public:
 
 public:
     booster::robot::RobotMode mode_; ///< Target robot operating mode.
+};
+
+/** @brief Request payload for B1LocoClient::SetCustomModeEntryPolicy(). */
+class SetCustomModeEntryPolicyParameter {
+public:
+    SetCustomModeEntryPolicyParameter() = default;
+    explicit SetCustomModeEntryPolicyParameter(CustomModeEntryPolicy policy) :
+        policy_(policy) {}
+
+    bool IsValid() const {
+        return policy_ == CustomModeEntryPolicy::kPreparePose
+            || policy_ == CustomModeEntryPolicy::kZeroTorque
+            || policy_ == CustomModeEntryPolicy::kSmoothTransition;
+    }
+
+    /** @brief Parses an integer policy; invalid input leaves this object unchanged. */
+    void FromJson(const nlohmann::json &json) {
+        const auto &policy = json.at("policy");
+        if (!policy.is_number_integer() || (policy != 0 && policy != 1 && policy != 2)) {
+            throw std::invalid_argument(
+                "policy must be 0 (prepare pose), 1 (zero torque), or 2 (smooth transition)");
+        }
+        policy_ = static_cast<CustomModeEntryPolicy>(policy.get<int32_t>());
+    }
+
+    nlohmann::json ToJson() const {
+        if (!IsValid()) {
+            throw std::invalid_argument("invalid CustomMode entry policy");
+        }
+        return {{"policy", static_cast<int32_t>(policy_)}};
+    }
+
+    CustomModeEntryPolicy policy_ = CustomModeEntryPolicy::kPreparePose;
 };
 
 /**
@@ -564,7 +604,7 @@ public:
  * @brief Request payload for getting up and entering a requested robot mode.
  * @note Supported model: K1 | T1 | T2
  * @note GetUpVersion::kV2 supported model: K1
- * @note T2 supports kV1 with walking mode, but soccer mode is disabled on T2.
+ * @note Standard T2 supports kV1 with Walking or Soccer. T2_Hand keeps Soccer disabled.
  */
 class GetUpWithModeParameter {
 public:
@@ -1338,7 +1378,8 @@ private:
  *
  * @note Supported model: K1 | T2
  * @note Values 0 through 9 supported model: K1
- * @note kBowAndArrow and kCharlestonDance supported model: T2
+ * @note kBowAndArrow, kCharlestonDance, kStreetDance and
+ * kSweetSwayDance supported model: T2
  */
 enum class WholeBodyDanceId {
     kArbicDance = 0,          ///< Arabic dance trajectory; supported model: K1.
@@ -1352,6 +1393,8 @@ enum class WholeBodyDanceId {
     kMichaelDance1And2 = 9,   ///< Combined Michael dance parts 1 and 2; supported model: K1.
     kBowAndArrow = 10,        ///< Bow-and-arrow trajectory; supported model: T2.
     kCharlestonDance = 11,    ///< Charleston dance trajectory; supported model: T2.
+    kStreetDance = 12,       ///< Street Dance trajectory; supported model: T2.
+    kSweetSwayDance = 13,    ///< Sweet Sway dance trajectory; supported model: T2.
 };
 
 /**
@@ -1422,9 +1465,9 @@ enum class JointOrder {
 /**
  * @brief Per-model control gains and action scales for a trained trajectory.
  *
- * Each vector is ordered according to CustomModel::joint_order_. Multiple
- * entries may be supplied in CustomModel::params_ when the model requires more
- * than one parameter set.
+ * Control vectors use the robot controller's joint order (MuJoCo/URDF order).
+ * CustomModel::joint_order_ selects the policy/trajectory joint convention.
+ * The current motion service accepts one parameter set.
  */
 class CustomModelParams {
 public:
@@ -1436,12 +1479,15 @@ public:
      * @param action_scale Per-joint action scaling factors.
      * @param kp Per-joint proportional gains.
      * @param kd Per-joint derivative gains.
+     * @param torque_limit Optional per-joint torque limits. Empty uses the
+     * controller's configured limits.
      */
     CustomModelParams(const std::vector<double> &action_scale,
                       const std::vector<double> &kp,
-                      const std::vector<double> &kd) :
+                      const std::vector<double> &kd,
+                      const std::vector<double> &torque_limit = {}) :
         action_scale_(action_scale),
-        kp_(kp), kd_(kd) {
+        kp_(kp), kd_(kd), torque_limit_(torque_limit) {
     }
 
     /**
@@ -1458,14 +1504,20 @@ public:
         if (json.contains("kd")) {
             kd_ = json["kd"].get<std::vector<double>>();
         }
+        if (json.contains("torque_limit")) {
+            torque_limit_ = json["torque_limit"].get<std::vector<double>>();
+        }
     }
 
-    /** @brief Serializes all model parameters. @return JSON object containing `action_scale`, `kp`, and `kd`. */
+    /** @brief Serializes gains and scales, plus nonempty optional torque limits. */
     nlohmann::json ToJson() const {
         nlohmann::json json;
         json["action_scale"] = action_scale_;
         json["kp"] = kp_;
         json["kd"] = kd_;
+        if (!torque_limit_.empty()) {
+            json["torque_limit"] = torque_limit_;
+        }
         return json;
     }
 
@@ -1473,6 +1525,7 @@ public:
     std::vector<double> action_scale_; ///< Per-joint action scaling factors.
     std::vector<double> kp_;           ///< Per-joint proportional gains.
     std::vector<double> kd_;           ///< Per-joint derivative gains.
+    std::vector<double> torque_limit_; ///< Optional per-joint torque limits.
 };
 
 /** @brief Model file and runtime parameters used by a custom trained trajectory. */
@@ -1483,9 +1536,9 @@ public:
 
     /**
      * @brief Constructs a custom model description.
-     * @param file_path Model file path visible to the robot service.
-     * @param params One or more control parameter sets.
-     * @param joint_order Joint-index convention used by the model and vectors.
+     * @param file_path ONNX (.onnx) or TorchScript model path visible to the robot service.
+     * @param params A single control parameter set; omitted fields use service defaults.
+     * @param joint_order Policy/trajectory joint convention; controls use MuJoCo/URDF order.
      */
     CustomModel(const std::string &file_path,
                 const std::vector<CustomModelParams> &params,
@@ -1525,7 +1578,7 @@ public:
     }
 
 public:
-    std::string file_path_;                 ///< Model file path resolved by the robot service.
+    std::string file_path_;                 ///< ONNX or TorchScript policy path resolved by the service.
     std::vector<CustomModelParams> params_; ///< Runtime control parameter sets.
     JointOrder joint_order_ = JointOrder::kMuJoCo; ///< Joint-index convention.
 };
@@ -1541,7 +1594,7 @@ public:
 
     /**
      * @brief Constructs a custom trained-trajectory request.
-     * @param traj_file_path Trajectory file path visible to the robot service.
+     * @param traj_file_path PyTorch pickle trajectory (.pt) containing dof_pos, dof_vel and rot_mat.
      * @param model Model and control configuration used to replay the trajectory.
      */
     CustomTrainedTraj(const std::string &traj_file_path, const CustomModel &model) :
@@ -1659,22 +1712,22 @@ public:
 
 /**
  * @brief Requested implementations of the visual side-foot kick.
- * @note The server does not reject either value by robot model. kV1 requests
- * the base visual-kick path. kV2 uses the WBC path when enabled by the factory
- * software and otherwise falls back to the configured non-WBC path.
- * Missing or unreachable motions return kRpcStatusCodeStateTransitionFailed.
+ * @note kV1 requests the base visual-kick controller, the low-speed kick on T2.
+ * On K1, and on T2 in Soccer, kV2 toggles automatic kicking within active
+ * controller 12; another active controller causes the request to be refused.
+ * T2 Walking and legacy models switch controllers on start/stop.
+ * Send ball/goal references separately as brain::msg::Kick DDS messages.
  * @see @ref b1_loco_model_support_matrix
  */
 enum class VisualKickVersion {
-    kV1 = 0, ///< Requests the base visual-kick path.
-    kV2 = 1, ///< Uses WBC toggle tasks or the configured non-WBC fallback path.
+    kV1 = 0, ///< Base visual-kick controller; low-speed kick on T2.
+    kV2 = 1, ///< Toggles automatic kicking or switches controllers according to model/mode.
 };
 
 /**
  * @brief Request payload for starting or stopping the visual side-foot kick.
- * @note Runtime behavior is determined by the factory gait capability and the
- * motions registered in the robot software, not by a model-name gate. Detect
- * an unavailable path through kRpcStatusCodeStateTransitionFailed.
+ * @note Runtime behavior depends on the model, active mode/controller and
+ * motions registered in the robot software. See VisualKickVersion.
  * @see @ref b1_loco_model_support_matrix
  */
 class VisualKickParameter {

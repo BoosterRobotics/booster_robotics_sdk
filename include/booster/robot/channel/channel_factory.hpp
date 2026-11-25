@@ -53,11 +53,16 @@ public:
     template <typename MSG>
     /** @brief Creates a DDS writer channel. Returns null if the factory is uninitialized. */
     ChannelPtr<MSG> CreateSendChannel(const std::string &name, bool reliable = false) {
-        if (dds_factory_model_ == nullptr) {
-            std::cerr << "ChannelFactory is not initialized before creating writer for " << name << std::endl;
-            return nullptr;
+        ChannelPtr<MSG> channel_ptr;
+        {
+            // Keep topic lookup and creation atomic across concurrent channel initialization.
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (dds_factory_model_ == nullptr) {
+                std::cerr << "ChannelFactory is not initialized before creating writer for " << name << std::endl;
+                return nullptr;
+            }
+            channel_ptr = dds_factory_model_->CreateTopicChannel<MSG>(name);
         }
-        ChannelPtr<MSG> channel_ptr = dds_factory_model_->CreateTopicChannel<MSG>(name);
         dds_factory_model_->SetWriter(channel_ptr, reliable);
         return channel_ptr;
     }
@@ -69,11 +74,16 @@ public:
         std::function<void(const void *)> handler,
         bool reliable = false,
         const common::DdsReaderExecutorOptions &executor_options = {}) {
-        if (dds_factory_model_ == nullptr) {
-            std::cerr << "ChannelFactory is not initialized before creating reader for " << name << std::endl;
-            return nullptr;
+        ChannelPtr<MSG> channel_ptr;
+        {
+            // Keep topic lookup and creation atomic across concurrent channel initialization.
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (dds_factory_model_ == nullptr) {
+                std::cerr << "ChannelFactory is not initialized before creating reader for " << name << std::endl;
+                return nullptr;
+            }
+            channel_ptr = dds_factory_model_->CreateTopicChannel<MSG>(name);
         }
-        ChannelPtr<MSG> channel_ptr = dds_factory_model_->CreateTopicChannel<MSG>(name);
         dds_factory_model_->SetReader(channel_ptr, handler, reliable, executor_options);
         return channel_ptr;
     }
